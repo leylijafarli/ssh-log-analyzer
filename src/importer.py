@@ -5,7 +5,8 @@ from pathlib import Path
 
 from src.parser import parse_line
 
-CHUNK_SIZE = 1024 * 1024  # 1 MB
+CHUNK_SIZE = 1024 * 1024
+BATCH_SIZE = 1000
 
 
 def file_fingerprint(path):
@@ -24,60 +25,76 @@ def import_file(conn, path, year):
 
     existing = conn.execute(
         "SELECT id FROM log_sources WHERE file_hash = ?",
-        (file_hash,),
+        (file_hash,)
     ).fetchone()
 
     if existing:
-        return {"status": "duplicate", "imported": 0, "ignored": 0}
+        return {
+            "status": "duplicate",
+            "imported": 0,
+            "ignored": 0
+        }
 
-    events = []
+    imported = 0
     ignored = 0
-
-    with path.open(encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            event = parse_line(line, line_number, year)
-
-            if event is None:
-                ignored += 1
-            else:
-                events.append(event)
+    batch = []
 
     with conn:
         cursor = conn.execute(
-            """
-            INSERT INTO log_sources (filename, imported_at, file_hash)
-            VALUES (?, ?, ?)
-            """,
+            """INSERT INTO log_sources
+               (filename, imported_at, file_hash)
+               VALUES (?, ?, ?)""",
             (
                 path.name,
                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                file_hash,
-            ),
+                file_hash
+            )
         )
 
         source_id = cursor.lastrowid
 
-        conn.executemany(
-            """
-            INSERT INTO auth_events
-            (source_id, timestamp, event_type, username, source_ip, line_number)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
+        with path.open(encoding="utf-8", errors="replace") as file:
+            for line_number, line in enumerate(file, start=1):
+                event = parse_line(line, line_number, year)
+
+                if event is None:
+                    ignored += 1
+                    continue
+
+                batch.append((
                     source_id,
                     event["timestamp"],
                     event["event_type"],
                     event["username"],
                     event["source_ip"],
-                    event["line_number"],
+                    event["line_number"]
+                ))
+
+                if len(batch) >= BATCH_SIZE:
+                    conn.executemany(
+                        """INSERT INTO auth_events
+                           (source_id, timestamp, event_type, username,
+                            source_ip, line_number)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        batch
+                    )
+
+                    imported += len(batch)
+                    batch.clear()
+
+            if batch:
+                conn.executemany(
+                    """INSERT INTO auth_events
+                       (source_id, timestamp, event_type, username,
+                        source_ip, line_number)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    batch
                 )
-                for event in events
-            ],
-        )
+
+                imported += len(batch)
 
     return {
         "status": "imported",
-        "imported": len(events),
-        "ignored": ignored,
+        "imported": imported,
+        "ignored": ignored
     }
