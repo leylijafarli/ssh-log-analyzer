@@ -25,32 +25,29 @@ def import_file(conn, path, year):
 
     existing = conn.execute(
         "SELECT id FROM log_sources WHERE file_hash = ?",
-        (file_hash,)
+        (file_hash,),
     ).fetchone()
 
     if existing:
-        return {
-            "status": "duplicate",
-            "imported": 0,
-            "ignored": 0
-        }
+        return {"status": "duplicate", "imported": 0, "ignored": 0}
 
+    batch_size = 1000
+    batch = []
     imported = 0
     ignored = 0
-    batch = []
 
     with conn:
         cursor = conn.execute(
-            """INSERT INTO log_sources
-               (filename, imported_at, file_hash)
-               VALUES (?, ?, ?)""",
+            """
+            INSERT INTO log_sources (filename, imported_at, file_hash)
+            VALUES (?, ?, ?)
+            """,
             (
                 path.name,
                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                file_hash
-            )
+                file_hash,
+            ),
         )
-
         source_id = cursor.lastrowid
 
         with path.open(encoding="utf-8", errors="replace") as file:
@@ -67,34 +64,34 @@ def import_file(conn, path, year):
                     event["event_type"],
                     event["username"],
                     event["source_ip"],
-                    event["line_number"]
+                    event["line_number"],
                 ))
 
-                if len(batch) >= BATCH_SIZE:
+                if len(batch) >= batch_size:
                     conn.executemany(
-                        """INSERT INTO auth_events
-                           (source_id, timestamp, event_type, username,
-                            source_ip, line_number)
-                           VALUES (?, ?, ?, ?, ?, ?)""",
-                        batch
+                        """
+                        INSERT INTO auth_events
+                        (source_id, timestamp, event_type, username, source_ip, line_number)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        batch,
                     )
-
                     imported += len(batch)
                     batch.clear()
 
-            if batch:
-                conn.executemany(
-                    """INSERT INTO auth_events
-                       (source_id, timestamp, event_type, username,
-                        source_ip, line_number)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    batch
-                )
-
-                imported += len(batch)
+        if batch:
+            conn.executemany(
+                """
+                INSERT INTO auth_events
+                (source_id, timestamp, event_type, username, source_ip, line_number)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                batch,
+            )
+            imported += len(batch)
 
     return {
         "status": "imported",
         "imported": imported,
-        "ignored": ignored
+        "ignored": ignored,
     }
